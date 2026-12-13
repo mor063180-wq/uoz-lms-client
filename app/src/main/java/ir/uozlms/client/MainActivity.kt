@@ -109,7 +109,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.4.1 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v0.4.2 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -400,7 +400,7 @@ class MainActivity : Activity() {
                 tv("کلاس زنده داخل همین برنامه باز می‌شود، بدون اپ جدا.",
                     13.5f, Color.parseColor("#B7E3CC"))
             )
-            hero.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { DASHBOARD_URL }) },
+            hero.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { startUrl() }) },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { topMargin = dp(16) })
         }
@@ -620,7 +620,7 @@ class MainActivity : Activity() {
                 if (course.term.isBlank()) "" else "ترم " + course.term)
                 .filter { it.isNotBlank() }.joinToString(" · "),
             13.5f, Color.parseColor("#B7E3CC")))
-        hero.addView(goldButton("باز کردن این درس در سامانه") { openWeb(course.url.ifBlank { DASHBOARD_URL }) },
+        hero.addView(goldButton("باز کردن این درس در سامانه") { openWeb(course.url.ifBlank { startUrl() }) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(16) })
         root.addView(hero, blockParams(top = 8))
@@ -636,7 +636,7 @@ class MainActivity : Activity() {
         links.forEachIndexed { index, (icon, title, sub) ->
             linksCard.addView(
                 listRow(icon, "green", title, sub, divider = index < links.size - 1) {
-                    openWeb(course.url.ifBlank { DASHBOARD_URL })
+                    openWeb(course.url.ifBlank { startUrl() })
                 }
             )
         }
@@ -660,7 +660,7 @@ class MainActivity : Activity() {
             tv("از داشبورد سامانه وارد جلسه شو؛\nمیکروفون، دوربین و چت آنجاست.", 13.5f, cText2)
                 .apply { gravity = Gravity.CENTER }
         )
-        stage.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { DASHBOARD_URL }) },
+        stage.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { startUrl() }) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(20) })
         root.addView(stage, blockParams(top = 18))
@@ -914,7 +914,7 @@ class MainActivity : Activity() {
             }
         )
         appCard.addView(
-            listRow("grad", "green", "دربارهٔ برنامه", "lms-client · نسخهٔ ۰٫۴٫۱", divider = false) {
+            listRow("grad", "green", "دربارهٔ برنامه", "lms-client · نسخهٔ ۰٫۴٫۲", divider = false) {
                 toast("lms-client برای دانشگاه زابل")
             }
         )
@@ -1538,7 +1538,15 @@ class MainActivity : Activity() {
                 )
                 val text = json.optString("text")
                 if (json.optBoolean("hasLogout")) {
-                    prefs().edit().putBoolean(KEY_LOGGED_IN, true).apply()
+                    prefs().edit().putBoolean(KEY_LOGGED_IN, true)
+                        .putString(KEY_DASHBOARD_URL, view.url ?: "").apply()
+                } else if (text.contains("اخبار") && webOpen &&
+                    prefs().getBoolean(KEY_LOGGED_IN, false)
+                ) {
+                    // Landed on the public news home: session expired.
+                    prefs().edit().putBoolean(KEY_LOGGED_IN, false).apply()
+                    view.loadUrl(LOGIN_URL)
+                    return@evaluateJavascript
                 }
                 val nameMatch = Regex(
                     "(?:سلام|خوش آمدید|خوش‌آمدید)[،, ]+([^\n]{2,40})"
@@ -1715,7 +1723,10 @@ class MainActivity : Activity() {
     // open the dashboard directly; if the session expired the server
     // redirects back to login on its own.
     private fun startUrl(): String =
-        if (prefs().getBoolean(KEY_LOGGED_IN, false)) DASHBOARD_URL else LOGIN_URL
+        if (prefs().getBoolean(KEY_LOGGED_IN, false)) {
+            prefs().getString(KEY_DASHBOARD_URL, "")?.ifBlank { DASHBOARD_URL }
+                ?: DASHBOARD_URL
+        } else LOGIN_URL
 
     private fun showLog() {
         val text = TextView(this).apply {
@@ -1889,6 +1900,7 @@ class MainActivity : Activity() {
         private const val KEY_NAME = "studentName"
         private const val KEY_COURSES = "extractedCourses"
         private const val KEY_TABLE_SYNCED_AT = "tableSyncedAt"
+        private const val KEY_DASHBOARD_URL = "dashboardUrl"
         private const val KEY_REMIND_ASSIGN = "remindAssignment"
         private const val KEY_REMIND_CLASS = "remindClass"
         private const val REQ_MIC = 1001
