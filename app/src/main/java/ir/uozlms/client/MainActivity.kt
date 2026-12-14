@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.9.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v0.10.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -768,6 +768,8 @@ class MainActivity : Activity() {
 
     private fun settingsScreen(root: LinearLayout) {
         root.addView(tv("تنظیمات", 25f, cText, bold = true))
+        root.addView(goldButton("کاوش خودکار همهٔ بخش‌ها") { startAutoProbe() },
+            blockParams(top = 12))
         root.addView(tv("حساب، ظاهر و اعلان‌ها را از اینجا تنظیم کن.", 14f, cText2))
 
         val profile = LinearLayout(this).apply {
@@ -1378,6 +1380,11 @@ class MainActivity : Activity() {
                     checkLoggedIn(view)
                     probeEndpointPaths(view)
                     preciseProbe(view)
+                    if (autoProbeQueue.isNotEmpty() ||
+                        (url ?: "").contains("/Student/")) {
+                        // advance only while auto-probe running
+                        if (autoProbeRunning) autoProbeNext(view)
+                    }
                     extractUserData(view)
                     view.postDelayed({ extractUserData(view) }, 1800)
                     view.postDelayed({ extractUserData(view) }, 4500)
@@ -1929,6 +1936,38 @@ class MainActivity : Activity() {
                 }
             }, 5000)
         }
+    }
+
+
+    // Auto-probe: visit every section once, probe logs each, toast at end.
+    private val autoProbeQueue = mutableListOf<String>()
+    private var autoProbeRunning = false
+    private fun startAutoProbe() {
+        autoProbeQueue.clear()
+        autoProbeQueue.addAll(listOf(
+            "/Student/Course", "/Student/OnlineClass", "/Student/HomeWork",
+            "/Student/Match", "/Student/Evaluation", "/Student/Calendar",
+            "/Student/UserNotice", "/Student/Inbox"
+        ))
+        autoProbeRunning = true
+        AppLog.i("autoprobe", "start sections=" + autoProbeQueue.size)
+        openWeb("https://lms.uoz.ac.ir" + autoProbeQueue.removeAt(0))
+    }
+    private fun autoProbeNext(view: WebView) {
+        if (autoProbeQueue.isEmpty()) {
+            autoProbeRunning = false
+            AppLog.i("autoprobe", "done")
+            android.widget.Toast.makeText(
+                this, "کاوش همهٔ بخش‌ها ثبت شد ✅ لاگ رو بفرست",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val next = autoProbeQueue.removeAt(0)
+        AppLog.i("autoprobe", "next " + next)
+        view.postDelayed({
+            view.loadUrl("https://lms.uoz.ac.ir" + next)
+        }, 6000)
     }
 
     private fun prefs() = getSharedPreferences("app", MODE_PRIVATE)
