@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v1.0.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v1.1.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -419,9 +419,9 @@ class MainActivity : Activity() {
             Tile("lessons", "book", "green", "درس‌ها",
                 if (courses.isEmpty()) "بعد از ورود خوانده می‌شود"
                 else "${Schedule.faNum(courses.size)} درس تو") { showTab("lessons") },
-            Tile("files", "folder", "blue", "فایل‌ها", "جزوه و اسلاید در سامانه") { openWeb(sectionUrl("classes").ifBlank { startUrl() }) },
-            Tile("assignments", "clip", "gold", "تکلیف‌ها", "مهلت‌ها در سامانه") { openWeb(sectionUrl("assignments").ifBlank { startUrl() }) },
-            Tile("grades", "award", "purple", "نمره‌ها", "نمره‌های ثبت‌شده در سامانه") { openWeb(sectionUrl("grades").ifBlank { startUrl() }) }
+            Tile("files", "folder", "blue", "جلسات", "جلسات آنلاین تو") { showTab("notifications") },
+            Tile("assignments", "clip", "gold", "تکلیف‌ها", "مهلت‌های تو") { showTab("notifications") },
+            Tile("grades", "award", "purple", "آزمون‌ها", "آزمون‌های تو") { showTab("notifications") }
         )
         root.addView(tilesView(tiles), blockParams(top = 16))
 
@@ -565,7 +565,7 @@ class MainActivity : Activity() {
                     tv("وارد سامانه شو و داشبورد را باز کن؛\nدرس‌های خودت خودکار خوانده می‌شوند.",
                         13.5f, cText2).apply { gravity = Gravity.CENTER }
                 )
-                empty.addView(goldButton("باز کردن سامانه") { openWeb(startUrl()) },
+                empty.addView(goldButton("ورود به سامانه") { openWeb(LOGIN_URL) },
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                         .apply { topMargin = dp(18) })
                 listWrap.addView(empty, blockParams(top = 12))
@@ -629,7 +629,7 @@ class MainActivity : Activity() {
                 if (course.term.isBlank()) "" else "ترم " + course.term)
                 .filter { it.isNotBlank() }.joinToString(" · "),
             13.5f, Color.parseColor("#B7E3CC")))
-        hero.addView(goldButton("باز کردن این درس در سامانه") { openWeb(course.url.ifBlank { startUrl() }) },
+        hero.addView(goldButton("جلسات و تکلیف‌های من") { showTab("notifications") },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(16) })
         root.addView(hero, blockParams(top = 8))
@@ -645,7 +645,7 @@ class MainActivity : Activity() {
         links.forEachIndexed { index, (icon, title, sub) ->
             linksCard.addView(
                 listRow(icon, "green", title, sub, divider = index < links.size - 1) {
-                    openWeb(course.url.ifBlank { startUrl() })
+                    showTab("notifications")
                 }
             )
         }
@@ -743,7 +743,7 @@ class MainActivity : Activity() {
                 13.5f, cText2
             ).apply { gravity = Gravity.CENTER }
         )
-        val open = goldButton("دیدن در سامانهٔ دانشگاه") { openWeb(startUrl()) }
+        val open = goldButton("ورود به سامانهٔ دانشگاه") { openWeb(LOGIN_URL) }
         empty.addView(open, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(18) })
@@ -927,7 +927,7 @@ class MainActivity : Activity() {
         )
         appCard.addView(
             listRow("download", "blue", "دانلودها", "جزوه‌های ذخیره‌شده در پوشهٔ دانلود گوشی", divider = true) {
-                openWeb(startUrl())
+                toast("فایل‌ها در پوشهٔ دانلود گوشی ذخیره می‌شوند")
             }
         )
         appCard.addView(
