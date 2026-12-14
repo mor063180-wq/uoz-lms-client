@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.6.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v0.7.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -708,6 +708,23 @@ class MainActivity : Activity() {
             renderContent()
         }, blockParams(top = 16))
 
+        val fetched = listOf(
+            "assignments" to "تکالیف", "exams" to "آزمون‌ها",
+            "grades" to "ارزیابی‌ها", "notices" to "اطلاعیه‌ها",
+            "calendar" to "تقویم"
+        )
+        for ((key, title) in fetched) {
+            val rows = sectionRows(key)
+            if (rows.isEmpty()) continue
+            root.addView(sectionHead(title))
+            val box = card()
+            for (row in rows.take(20)) {
+                box.addView(tv(row, 13.5f, cText2).apply {
+                    setPadding(0, dp(6), 0, dp(6))
+                })
+            }
+            root.addView(box)
+        }
         val empty = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -1359,6 +1376,7 @@ class MainActivity : Activity() {
                     checkLoggedIn(view)
                     probeEndpointPaths(view)
                     directFetchCourses()
+                    directFetchAllSections()
                     extractUserData(view)
                     view.postDelayed({ extractUserData(view) }, 1800)
                     view.postDelayed({ extractUserData(view) }, 4500)
@@ -1705,7 +1723,8 @@ class MainActivity : Activity() {
     // Direct data fetch (owner direction): call the site's own data
     // endpoints with the session cookie instead of showing web pages.
     // Logs status/counts only, never bodies or cookies.
-    private fun directFetchCourses() {
+    private fun directFetchCourses()
+                    directFetchAllSections() {
         Thread {
             try {
                 val url = java.net.URL("https://lms.uoz.ac.ir/Student/Course")
@@ -1770,6 +1789,74 @@ class MainActivity : Activity() {
             )
         }
         return out.distinctBy { it.code.ifBlank { it.id } }
+    }
+
+
+    // Direct fetch of every section's data endpoint; rows stored on-device
+    // and rendered natively. Logs status/counts only.
+    private fun directFetchAllSections() {
+        val sections = listOf(
+            "sessions" to "/Student/OnlineClass/_Grid",
+            "assignments" to "/Student/HomeWork",
+            "exams" to "/Student/Match",
+            "grades" to "/Student/Evaluation",
+            "calendar" to "/Student/Calendar",
+            "notices" to "/Student/UserNotice"
+        )
+        Thread {
+            for ((key, path) in sections) {
+                try {
+                    val url = java.net.URL("https://lms.uoz.ac.ir" + path)
+                    val conn = url.openConnection() as java.net.HttpURLConnection
+                    conn.instanceFollowRedirects = false
+                    conn.connectTimeout = 15000
+                    conn.readTimeout = 20000
+                    CookieManager.getInstance().getCookie(url.toString())
+                        ?.let { conn.setRequestProperty("Cookie", it) }
+                    conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+                    val code = conn.responseCode
+                    AppLog.i("direct", key + " status=" + code)
+                    if (code != 200) continue
+                    val html = conn.inputStream.bufferedReader().readText()
+                    if (html.contains("type=\"password\"")) {
+                        AppLog.w("direct", key + " session expired"); continue
+                    }
+                    val rows = parseGenericRows(html)
+                    AppLog.i("direct", key + " rows=" + rows.size)
+                    if (rows.isNotEmpty()) {
+                        prefs().edit().putString(
+                            "rows_" + key,
+                            rows.joinToString("\n") { Uri.encode(it) }
+                        ).apply()
+                    }
+                } catch (e: Exception) {
+                    AppLog.w("direct", key + " failed " + e.javaClass.simpleName)
+                }
+            }
+            runOnUiThread { render() }
+        }.start()
+    }
+
+    private fun parseGenericRows(html: String): List<String> {
+        val out = mutableListOf<String>()
+        val rowRe = Regex("(?is)<tr[^>]*>(.*?)</tr>")
+        val cellRe = Regex("(?is)<td[^>]*>(.*?)</td>")
+        val tagRe = Regex("(?s)<[^>]+>")
+        for (row in rowRe.findAll(html)) {
+            val cells = cellRe.findAll(row.groupValues[1]).map {
+                android.text.Html.fromHtml(it.groupValues[1].replace(tagRe, " "))
+                    .toString().replace(Regex("\\s+"), " ").trim()
+            }.filter { it.isNotBlank() }.toList()
+            if (cells.size >= 2) out.add(cells.joinToString(" · "))
+            if (out.size >= 60) break
+        }
+        return out
+    }
+
+    private fun sectionRows(key: String): List<String> {
+        val raw = prefs().getString("rows_" + key, "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return raw.lines().map { Uri.decode(it) }
     }
 
     private fun prefs() = getSharedPreferences("app", MODE_PRIVATE)
