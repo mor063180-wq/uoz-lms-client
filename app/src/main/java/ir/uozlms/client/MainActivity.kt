@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.8.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v0.9.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -1377,6 +1377,7 @@ class MainActivity : Activity() {
                     CookieManager.getInstance().flush()
                     checkLoggedIn(view)
                     probeEndpointPaths(view)
+                    preciseProbe(view)
                     extractUserData(view)
                     view.postDelayed({ extractUserData(view) }, 1800)
                     view.postDelayed({ extractUserData(view) }, 4500)
@@ -1864,6 +1865,70 @@ class MainActivity : Activity() {
         val raw = prefs().getString("rows_" + key, "") ?: ""
         if (raw.isBlank()) return emptyList()
         return raw.lines().map { Uri.decode(it) }
+    }
+
+
+    // Precise endpoint probe (Claude-designed, owner-approved): hooks XHR,
+    // replays bindTable(1), logs only paths, field/header names, status,
+    // response shape. Never values, bodies, cookies or personal data.
+    private fun preciseProbe(view: WebView) {
+        val js = """
+            (() => {
+              window.__probe = [];
+              if (window.__hooked) return; window.__hooked = true;
+              const mask = s => String(s).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/gi,'{id}').replace(/\d+/g,'{n}');
+              const path = u => { try { const x = new URL(u, location.href);
+                if (!/^https?:${'$'}/.test(x.protocol)) return x.protocol;
+                return x.origin === location.origin ? mask(x.pathname) : x.host; } catch { return '?'; } };
+              const keys = b => {
+                if (b == null) return [];
+                if (typeof b === 'string' && /^\s*[\[{]/.test(b))
+                  try { return Object.keys(JSON.parse(b)).map(mask); } catch { return ['unreadable']; }
+                if (typeof b === 'string' || b instanceof FormData || b instanceof URLSearchParams)
+                  return [...new Set([...new URLSearchParams(b).keys()].map(mask))];
+                return ['other'];
+              };
+              const shape = (text, type) => {
+                if (type.includes('json')) try { const j = JSON.parse(text), o = Array.isArray(j) ? j[0] : j;
+                  return { array: Array.isArray(j), keys: o && typeof o === 'object' ? Object.keys(o).map(mask) : [] };
+                } catch { return 'bad json'; }
+                const t = document.createElement('template'); t.innerHTML = text;
+                const all = sel => [...t.content.querySelectorAll(sel)];
+                return { rows: all('tr').length, headers: all('thead th').map(e => e.textContent.trim()),
+                  actions: [...new Set(all('a,button,form,[onclick],[data-page]').map(e => {
+                    const u = e.getAttribute('href') || e.getAttribute('action');
+                    const fn = (e.getAttribute('onclick') || '').match(/^\s*[A-Za-z_.]+/);
+                    return [e.tagName, e.getAttributeNames().join(' '), u ? path(u) : '', fn ? fn[0] : ''].join('|');
+                  }))] };
+              };
+              const X = XMLHttpRequest.prototype, { open, send, setRequestHeader } = X;
+              X.open = function (m, u, ...r) {
+                this._p = { m, p: path(u), h: [], query: [...new URL(u, location.href).searchParams.keys()].map(mask) };
+                return open.call(this, m, u, ...r);
+              };
+              X.setRequestHeader = function (n, v) { this._p && this._p.h.push(n); return setRequestHeader.call(this, n, v); };
+              X.send = function (b) {
+                const pr = this._p;
+                if (pr) { pr.body = keys(b); this.addEventListener('loadend', () => {
+                  pr.status = this.status;
+                  pr.type = (this.getResponseHeader('content-type') || '').split(';')[0];
+                  if (['', 'text'].includes(this.responseType)) pr.shape = shape(this.responseText, pr.type);
+                  window.__probe.push(pr);
+                }); }
+                return send.call(this, b);
+              };
+            })()
+        """.trimIndent()
+        view.evaluateJavascript(js) {
+            view.evaluateJavascript(
+                "window.bindTable && window.bindTable(1)", null
+            )
+            view.postDelayed({
+                view.evaluateJavascript("JSON.stringify(window.__probe)") { result ->
+                    AppLog.i("probe2", (result ?: "null").take(3500))
+                }
+            }, 5000)
+        }
     }
 
     private fun prefs() = getSharedPreferences("app", MODE_PRIVATE)
