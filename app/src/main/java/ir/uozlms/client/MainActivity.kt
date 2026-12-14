@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.10.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v1.0.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -1734,7 +1734,7 @@ class MainActivity : Activity() {
     private fun directFetchCourses() {
         Thread {
             try {
-                val url = java.net.URL("https://lms.uoz.ac.ir/Student/Course")
+                val url = java.net.URL("https://lms.uoz.ac.ir/Student/Course/_Grid")
                 val conn = url.openConnection() as java.net.HttpURLConnection
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 15000
@@ -1742,6 +1742,12 @@ class MainActivity : Activity() {
                 CookieManager.getInstance().getCookie(url.toString())
                     ?.let { conn.setRequestProperty("Cookie", it) }
                 conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty(
+                    "Content-Type", "application/x-www-form-urlencoded"
+                )
+                conn.outputStream.write("pageIndex=1".toByteArray())
                 val code = conn.responseCode
                 AppLog.i("direct", "Course status=" + code)
                 if (code != 200) return@Thread
@@ -1804,11 +1810,11 @@ class MainActivity : Activity() {
     private fun directFetchAllSections() {
         val sections = listOf(
             "sessions" to "/Student/OnlineClass/_Grid",
-            "assignments" to "/Student/HomeWork",
-            "exams" to "/Student/Match",
-            "grades" to "/Student/Evaluation",
-            "calendar" to "/Student/Calendar",
-            "notices" to "/Student/UserNotice"
+            "assignments" to "/Student/HomeWork/_Grid",
+            "exams" to "/Student/Match/_Grid",
+            "grades" to "/Student/Evaluation/_Grid",
+            "notices" to "/Student/UserNotice/_Grid",
+            "inbox" to "/Student/Inbox/_Grid"
         )
         Thread {
             for ((key, path) in sections) {
@@ -1821,14 +1827,17 @@ class MainActivity : Activity() {
                     CookieManager.getInstance().getCookie(url.toString())
                         ?.let { conn.setRequestProperty("Cookie", it) }
                     conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
-                    if (path.endsWith("_Grid")) {
-                        conn.requestMethod = "POST"
-                        conn.doOutput = true
-                        conn.setRequestProperty(
-                            "Content-Type", "application/x-www-form-urlencoded"
-                        )
-                        conn.outputStream.write("page=1".toByteArray())
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.setRequestProperty(
+                        "Content-Type", "application/x-www-form-urlencoded"
+                    )
+                    val body = when (key) {
+                        "sessions" -> "from=&to=&pageIndex=1"
+                        "notices" -> "pageIndex=1&title="
+                        else -> "pageIndex=1"
                     }
+                    conn.outputStream.write(body.toByteArray())
                     val code = conn.responseCode
                     AppLog.i("direct", key + " status=" + code)
                     if (code != 200) continue
