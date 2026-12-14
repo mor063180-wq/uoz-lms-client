@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.5.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v0.6.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -1358,6 +1358,7 @@ class MainActivity : Activity() {
                     CookieManager.getInstance().flush()
                     checkLoggedIn(view)
                     probeEndpointPaths(view)
+                    directFetchCourses()
                     extractUserData(view)
                     view.postDelayed({ extractUserData(view) }, 1800)
                     view.postDelayed({ extractUserData(view) }, 4500)
@@ -1698,6 +1699,77 @@ class MainActivity : Activity() {
         return java.io.FileOutputStream(file) to { success: Boolean ->
             if (!success) file.delete()
         }
+    }
+
+
+    // Direct data fetch (owner direction): call the site's own data
+    // endpoints with the session cookie instead of showing web pages.
+    // Logs status/counts only, never bodies or cookies.
+    private fun directFetchCourses() {
+        Thread {
+            try {
+                val url = java.net.URL("https://lms.uoz.ac.ir/Student/Course")
+                val conn = url.openConnection() as java.net.HttpURLConnection
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 15000
+                conn.readTimeout = 20000
+                CookieManager.getInstance().getCookie(url.toString())
+                    ?.let { conn.setRequestProperty("Cookie", it) }
+                conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+                val code = conn.responseCode
+                AppLog.i("direct", "Course status=" + code)
+                if (code != 200) return@Thread
+                val html = conn.inputStream.bufferedReader().readText()
+                if (html.contains("type=\"password\"")) {
+                    AppLog.w("direct", "session expired")
+                    return@Thread
+                }
+                val courses = parseCourseRows(html)
+                AppLog.i("direct", "Course parsed=" + courses.size)
+                if (courses.isNotEmpty()) {
+                    runOnUiThread {
+                        if (storeExtractedCourses(courses, true)) render()
+                    }
+                }
+            } catch (e: Exception) {
+                AppLog.w("direct", "fetch failed " + e.javaClass.simpleName)
+            }
+        }.start()
+    }
+
+    private fun parseCourseRows(html: String): List<Course> {
+        val out = mutableListOf<Course>()
+        val rowRe = Regex("(?is)<tr[^>]*>(.*?)</tr>")
+        val cellRe = Regex("(?is)<t[dh][^>]*>(.*?)</t[dh]>")
+        val tagRe = Regex("(?s)<[^>]+>")
+        for (row in rowRe.findAll(html)) {
+            val cells = cellRe.findAll(row.groupValues[1]).map {
+                android.text.Html.fromHtml(
+                    it.groupValues[1].replace(tagRe, " ")
+                ).toString().replace(Regex("\\s+"), " ").trim()
+            }.toList()
+            val courseCell = cells.firstOrNull {
+                Regex("\\(\\d{5,}\\)").containsMatchIn(it)
+            } ?: continue
+            val code = Regex("\\((\\d{5,})\\)").find(courseCell)
+                ?.groupValues?.get(1) ?: ""
+            val name = courseCell.replace(Regex("\\(\\d+\\)"), "").trim()
+            val id = cells.firstOrNull { it.matches(Regex("\\d{1,6}")) } ?: code
+            val term = cells.firstOrNull {
+                it.contains("ترم") || it.matches(Regex("1[34]\\d{2}.*"))
+            } ?: ""
+            val teacher = cells.lastOrNull {
+                it.isNotBlank() && it != courseCell && it != id &&
+                    it != term && !it.contains("دانشکده") &&
+                    !it.contains("مرکز") && it.length in 3..40
+            } ?: ""
+            if (name.isNotBlank()) out.add(
+                Course(id = id, name = name, kind = "theory", icon = "book",
+                    tone = "green", teacher = teacher, code = code, term = term,
+                    url = "https://lms.uoz.ac.ir/Student/Course/Detail/" + id)
+            )
+        }
+        return out.distinctBy { it.code.ifBlank { it.id } }
     }
 
     private fun prefs() = getSharedPreferences("app", MODE_PRIVATE)
