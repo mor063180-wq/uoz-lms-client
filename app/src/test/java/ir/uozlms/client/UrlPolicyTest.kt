@@ -63,8 +63,19 @@ class UrlPolicyTest {
         assertEquals(UrlPolicy.Decision.Block, UrlPolicy.decide("file:///etc/passwd"))
     }
 
-    @Test fun microphoneOnlyTrusted() {
+    @Test fun microphoneOnlyExactHosts() {
+        assertTrue(UrlPolicy.mayUseMicrophone("lms.uoz.ac.ir"))
         assertTrue(UrlPolicy.mayUseMicrophone("vc.uoz.ac.ir"))
+        assertFalse(UrlPolicy.mayUseMicrophone("uoz.ac.ir"))
+        assertFalse(UrlPolicy.mayUseMicrophone("other.uoz.ac.ir"))
+        assertFalse(UrlPolicy.mayUseMicrophone("anything.adobeconnect.com"))
+        assertFalse(UrlPolicy.mayUseMicrophone("adobeconnect.com"))
         assertFalse(UrlPolicy.mayUseMicrophone("uoz.ac.ir.evil.example"))
+        assertFalse(UrlPolicy.mayUseMicrophone(null))
+    }
+
+    @Test fun navigationAllowlistUnchanged() {
+        assertTrue(UrlPolicy.isTrustedHost("other.uoz.ac.ir"))
+        assertTrue(UrlPolicy.isTrustedHost("anything.adobeconnect.com"))
     }
 }

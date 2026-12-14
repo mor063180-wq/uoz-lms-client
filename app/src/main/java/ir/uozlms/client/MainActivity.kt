@@ -4,8 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.DownloadManager
 import android.content.ClipData
+import android.content.ContentValues
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Message
+import android.provider.MediaStore
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -50,7 +51,9 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.net.URL
 import java.util.Calendar
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * lms-client: native Persian shell (home / lessons / class / notifications /
@@ -101,7 +104,10 @@ class MainActivity : Activity() {
     private var audioOnly = false
     private var pendingPermission: PermissionRequest? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
-    private var pendingDownload: (() -> Unit)? = null
+    // Bumped on logout/clear so in-flight extraction callbacks from a
+    // previous user can never write into the next user's data.
+    private var sessionEpoch = 0
+    private var pendingClearHistoryAfterLogin = false
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -176,7 +182,9 @@ class MainActivity : Activity() {
 
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
-                val b = insets.getInsets(WindowInsets.Type.systemBars())
+                val b = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.ime()
+                )
                 v.setPadding(b.left, b.top, b.right, 0)
                 navParams.bottomMargin = dp(12) + b.bottom
                 navBar.layoutParams = navParams
@@ -216,6 +224,7 @@ class MainActivity : Activity() {
         panel.addView(progress)
 
         webView = WebView(this)
+        webView.setBackgroundColor(cBg)
         panel.addView(
             webView,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -400,7 +409,7 @@ class MainActivity : Activity() {
                 tv("کلاس زنده داخل همین برنامه باز می‌شود، بدون اپ جدا.",
                     13.5f, Color.parseColor("#B7E3CC"))
             )
-            hero.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { startUrl() }) },
+            hero.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { CLASS_URL }) },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { topMargin = dp(16) })
         }
@@ -660,7 +669,7 @@ class MainActivity : Activity() {
             tv("از داشبورد سامانه وارد جلسه شو؛\nمیکروفون، دوربین و چت آنجاست.", 13.5f, cText2)
                 .apply { gravity = Gravity.CENTER }
         )
-        stage.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { startUrl() }) },
+        stage.addView(goldButton("ورود به کلاس") { openWeb(sectionUrl("sessions").ifBlank { CLASS_URL }) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(20) })
         root.addView(stage, blockParams(top = 18))
@@ -974,22 +983,71 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /**
+     * Clears everything that belongs to the signed-in user: stored
+     * name/courses/sections, in-memory schedule, log and WebView form
+     * data. Bumps [sessionEpoch] first so any extraction callback
+     * still in flight from the previous user is ignored. Idempotent:
+     * a no-op (apart from the epoch bump) when nothing is stored, so
+     * showing the login page on first run keeps the debug log.
+     */
+    private fun clearUserData() {
+        sessionEpoch++
+        val prefs = prefs()
+        val hasUserData = prefs.getBoolean(KEY_LOGGED_IN, false) ||
+            !(prefs.getString(KEY_NAME, "") ?: "").isBlank() ||
+            !(prefs.getString(KEY_COURSES, "") ?: "").isBlank() ||
+            !(prefs.getString(KEY_DASHBOARD_URL, "") ?: "").isBlank()
+        if (!hasUserData) {
+            prefs.edit().putBoolean(KEY_LOGGED_IN, false).apply()
+            return
+        }
+        val edit = prefs.edit()
+            .putBoolean(KEY_LOGGED_IN, false)
+            .remove(KEY_COURSES).remove(KEY_NAME).remove(KEY_TABLE_SYNCED_AT)
+            .remove(KEY_DASHBOARD_URL)
+        for (key in listOf("classes", "sessions", "assignments", "exams", "grades", "calendar")) {
+            edit.remove("section_" + key)
+        }
+        edit.apply()
+        Schedule.courses = emptyList()
+        triedClassesSync = false
+        if (::webView.isInitialized) webView.clearFormData()
+        AppLog.clear()
+        if (!webOpen) renderContent()
+    }
+
+    /**
+     * Logged-in state comes from the page itself (a logout link/form),
+     * never from the URL alone. On the first confirmed page after a
+     * login, the back history (which contains the login page) is cut.
+     */
+    private fun checkLoggedIn(view: WebView) {
+        val epoch = sessionEpoch
+        val js = "(function(){return !!document.querySelector(" +
+            "'a[href*=\"logout\" i],a[href*=\"logoff\" i]," +
+            "a[href*=\"signout\" i],form[action*=\"logout\" i]," +
+            "form[action*=\"logoff\" i],form[action*=\"signout\" i]');})();"
+        view.evaluateJavascript(js) { result ->
+            if (epoch != sessionEpoch) return@evaluateJavascript
+            if (result == "true") {
+                prefs().edit().putBoolean(KEY_LOGGED_IN, true).apply()
+                if (pendingClearHistoryAfterLogin) {
+                    pendingClearHistoryAfterLogin = false
+                    view.clearHistory()
+                }
+            }
+        }
+    }
+
     private fun logout() {
+        pendingClearHistoryAfterLogin = true
+        clearUserData()
         CookieManager.getInstance().removeAllCookies {
             CookieManager.getInstance().flush()
             WebStorage.getInstance().deleteAllData()
             webView.clearCache(true)
             webView.clearHistory()
-            val edit = prefs().edit()
-                .putBoolean(KEY_LOGGED_IN, false)
-                .remove(KEY_COURSES).remove(KEY_NAME).remove(KEY_TABLE_SYNCED_AT)
-            for (key in listOf("classes", "sessions", "assignments", "exams", "grades", "calendar")) {
-                edit.remove("section_" + key)
-            }
-            edit.apply()
-            Schedule.courses = emptyList()
-            triedClassesSync = false
-            AppLog.clear()
             webView.loadUrl(LOGIN_URL)
             showTab("home")
             toast("از حساب خارج شدی")
@@ -1246,14 +1304,21 @@ class MainActivity : Activity() {
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
-            AppLog.d("page", "finished ${AppLog.redactUrl(url ?: "")} title=${view.title ?: ""}")
+            AppLog.d(
+                "page",
+                "finished ${AppLog.redactUrl(url ?: "")} titleLen=${view.title?.length ?: 0}"
+            )
             CookieManager.getInstance().flush()
             if (url != null && url.startsWith("https://lms.uoz.ac.ir/")) {
                 if (url.contains("/Identity/Account/Login", ignoreCase = true)) {
-                    prefs().edit().putBoolean(KEY_LOGGED_IN, false).apply()
+                    // Login page shown (incl. website logout): the
+                    // previous user's on-device data must not survive.
+                    pendingClearHistoryAfterLogin = true
+                    clearUserData()
                     styleLoginPage(view)
                 } else {
                     CookieManager.getInstance().flush()
+                    checkLoggedIn(view)
                     extractUserData(view)
                     view.postDelayed({ extractUserData(view) }, 1800)
                     view.postDelayed({ extractUserData(view) }, 4500)
@@ -1310,7 +1375,17 @@ class MainActivity : Activity() {
         // Never let page console output reach logcat: Adobe scripts may
         // log the join link, which carries a session value.
         override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
-            AppLog.d("console", "${consoleMessage.messageLevel()} ${consoleMessage.message()} @${AppLog.redactUrl(consoleMessage.sourceId() ?: "")}:${consoleMessage.lineNumber()}")
+            val level = consoleMessage.messageLevel()
+            if (level == ConsoleMessage.MessageLevel.WARNING ||
+                level == ConsoleMessage.MessageLevel.ERROR
+            ) {
+                AppLog.w(
+                    "console",
+                    "$level ${consoleMessage.message()} " +
+                        "@${AppLog.redactUrl(consoleMessage.sourceId() ?: "")}:" +
+                        "${consoleMessage.lineNumber()}"
+                )
+            }
             return true
         }
 
@@ -1365,19 +1440,23 @@ class MainActivity : Activity() {
             resultMsg: Message
         ): Boolean {
             AppLog.d("popup", "onCreateWindow dialog=$isDialog gesture=$isUserGesture")
+            if (!isUserGesture) return false
             val popup = WebView(this@MainActivity)
+            popup.setBackgroundColor(cBg)
             popup.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     pv: WebView,
                     request: WebResourceRequest
                 ): Boolean {
-                    openWeb()
                     val target = request.url.toString()
-                    val decision = UrlPolicy.decide(target)
-                    if (decision is UrlPolicy.Decision.LoadInApp) {
-                        webView.loadUrl(decision.url)
-                    } else {
-                        route(target, request.hasGesture())
+                    openWeb()
+                    // route() loads/handles rewritten, external and
+                    // blocked URLs; a plain trusted URL returns false
+                    // and is loaded in the main WebView here.
+                    if (!route(target, true) &&
+                        !target.equals("about:blank", ignoreCase = true)
+                    ) {
+                        webView.loadUrl(target)
                     }
                     pv.destroy()
                     return true
@@ -1408,6 +1487,12 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * In-app download: the session cookie never leaves the app (the
+     * system DownloadManager would need it handed over and follows
+     * redirects to any host). Redirects are followed manually, only
+     * to trusted https hosts, with a hard size cap.
+     */
     private fun onDownload(
         url: String, userAgent: String, contentDisposition: String, mimeType: String
     ) {
@@ -1419,39 +1504,160 @@ class MainActivity : Activity() {
             toast("دانلود فقط از سایت دانشگاه انجام می‌شود")
             return
         }
-        val startDownload = {
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setMimeType(mimeType)
-                addRequestHeader("User-Agent", userAgent)
-                CookieManager.getInstance().getCookie(url)?.let {
-                    addRequestHeader("Cookie", it)
-                }
-                setTitle(URLUtil.guessFileName(url, contentDisposition, mimeType))
-                setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                )
-                setDestinationInExternalPublicDir(
-                    Environment.DIRECTORY_DOWNLOADS,
-                    URLUtil.guessFileName(url, contentDisposition, mimeType)
-                )
-            }
-            try {
-                (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-                toast("دانلود شروع شد")
+        val filename = DownloadPolicy.sanitiseFilename(
+            URLUtil.guessFileName(url, contentDisposition, mimeType)
+        )
+        val mime = mimeType.ifBlank { "application/octet-stream" }
+        toast("دانلود شروع شد")
+        Thread {
+            val saved = try {
+                downloadToDownloads(url, userAgent, filename, mime)
             } catch (e: Exception) {
-                toast("دانلود انجام نشد")
+                AppLog.e("download", "failed: " + e.javaClass.simpleName)
+                null
+            }
+            runOnUiThread {
+                if (saved != null) toast("ذخیره شد: $saved")
+                else toast("دانلود انجام نشد")
+            }
+        }.start()
+    }
+
+    /** Returns the saved filename, or null on any failure. */
+    private fun downloadToDownloads(
+        startUrl: String, userAgent: String, filename: String, mime: String
+    ): String? {
+        var current = startUrl
+        var connection: HttpsURLConnection? = null
+        var redirects = 0
+        while (true) {
+            val conn = URL(current).openConnection() as? HttpsURLConnection
+                ?: return null
+            connection = conn
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 60_000
+            conn.setRequestProperty("User-Agent", userAgent)
+            CookieManager.getInstance().getCookie(current)?.let {
+                conn.setRequestProperty("Cookie", it)
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location") ?: return null
+                conn.disconnect()
+                if (++redirects > DownloadPolicy.MAX_REDIRECTS) return null
+                val next = URL(URL(current), location).toString()
+                if (!next.startsWith("https://", ignoreCase = true) ||
+                    !UrlPolicy.isTrustedHost(
+                        try { Uri.parse(next).host } catch (e: Exception) { null }
+                    )
+                ) {
+                    AppLog.w("download", "redirect to untrusted host refused")
+                    return null
+                }
+                current = next
+                continue
+            }
+            if (code !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            break
+        }
+        val conn = connection ?: return null
+        try {
+            if (conn.contentLengthLong > DownloadPolicy.MAX_DOWNLOAD_BYTES) {
+                AppLog.w("download", "refused: larger than size cap")
+                return null
+            }
+            val openSink: () -> Pair<java.io.OutputStream, (Boolean) -> Unit> =
+                if (Build.VERSION.SDK_INT >= 29) {
+                    { mediaStoreSink(filename, mime) }
+                } else {
+                    { appDownloadsSink(filename) }
+                }
+            val (output, finish) = try {
+                openSink()
+            } catch (e: Exception) {
+                return null
+            }
+            var total = 0L
+            try {
+                conn.inputStream.use { input ->
+                    output.use { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > DownloadPolicy.MAX_DOWNLOAD_BYTES) {
+                                throw IllegalStateException("download too large")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                finish(false)
+                AppLog.e("download", "failed: " + e.javaClass.simpleName)
+                return null
+            }
+            finish(true)
+            AppLog.i("download", "saved bytes=$total")
+            return filename
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** API 29+: public Downloads via MediaStore, pending until done. */
+    private fun mediaStoreSink(
+        filename: String, mime: String
+    ): Pair<java.io.OutputStream, (Boolean) -> Unit> {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, filename)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+        ) ?: throw IllegalStateException("mediastore insert failed")
+        val stream = contentResolver.openOutputStream(uri)
+            ?: throw IllegalStateException("mediastore open failed")
+        return stream to { success: Boolean ->
+            if (success) {
+                val done = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, done, null, null)
+            } else {
+                contentResolver.delete(uri, null, null)
             }
         }
-        if (Build.VERSION.SDK_INT < 29 &&
-            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingDownload = startDownload
-            requestPermissions(
-                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE
-            )
-        } else {
-            startDownload()
+    }
+
+    /** Pre-API 29: app-specific Downloads dir, no storage permission. */
+    private fun appDownloadsSink(
+        filename: String
+    ): Pair<java.io.OutputStream, (Boolean) -> Unit> {
+        val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: throw IllegalStateException("no external files dir")
+        var file = java.io.File(dir, filename)
+        var suffix = 1
+        while (file.exists()) {
+            val dot = filename.lastIndexOf('.')
+            val renamed = if (dot > 0) {
+                filename.substring(0, dot) + " (" + suffix + ")" +
+                    filename.substring(dot)
+            } else {
+                filename + " (" + suffix + ")"
+            }
+            file = java.io.File(dir, renamed)
+            suffix++
+        }
+        return java.io.FileOutputStream(file) to { success: Boolean ->
+            if (!success) file.delete()
         }
     }
 
@@ -1488,14 +1694,36 @@ class MainActivity : Activity() {
 
     private var triedClassesSync = false
 
-    private fun storeExtractedCourses(courses: List<Course>) {
-        val raw = courses.joinToString("\n") {
+    private fun storeExtractedCourses(
+        courses: List<Course>,
+        dashboardLike: Boolean
+    ): Boolean {
+        val deduped = courses.distinctBy { course ->
+            if (course.url.isNotBlank()) {
+                ExtractionPolicy.dedupeKey(course.url)
+            } else {
+                "id:" + course.id
+            }
+        }
+        if (!ExtractionPolicy.mayReplaceCourses(
+                deduped.size, extractedCourses().size, dashboardLike
+            )
+        ) {
+            AppLog.i(
+                "extract",
+                "kept stored courses; new=" + deduped.size +
+                    " dashboardLike=" + dashboardLike
+            )
+            return false
+        }
+        val raw = deduped.joinToString("\n") {
             listOf(it.name, it.id, it.teacher, it.code, it.term, it.url)
                 .joinToString("\t") { field -> Uri.encode(field) }
         }
         prefs().edit().putString(KEY_COURSES, raw)
             .putLong(KEY_TABLE_SYNCED_AT, System.currentTimeMillis()).apply()
-        Schedule.courses = courses
+        Schedule.courses = deduped
+        return true
     }
 
     /**
@@ -1504,6 +1732,17 @@ class MainActivity : Activity() {
      * the university site only; the password is never seen or stored.
      */
     private fun extractUserData(view: WebView) {
+        val pageUrl = view.url ?: return
+        if (!pageUrl.startsWith("https://lms.uoz.ac.ir/") ||
+            pageUrl.contains("/Identity/Account/Login", ignoreCase = true)
+        ) {
+            return
+        }
+        val epoch = sessionEpoch
+        val dashboardLike = ExtractionPolicy.isDashboardLike(
+            pageUrl, sectionUrl("classes"),
+            prefs().getString(KEY_DASHBOARD_URL, "") ?: ""
+        )
         val js = """
             (function(){
               var links=[];
@@ -1522,9 +1761,40 @@ class MainActivity : Activity() {
                 if(cells.length>=4 && rows.length<80)
                   rows.push({cells:cells,href:a?a.href:''});
               });
+              var headerText='';
+              document.querySelectorAll(
+                'header,nav,[class*=header i],[class*=navbar i],' +
+                '[class*=topbar i],[class*=user i]'
+              ).forEach(function(el){
+                if(headerText.length<600)
+                  headerText+=(el.innerText||'')+'\n';
+              });
+              var hasLogout=!!document.querySelector(
+                'a[href*="logout" i],a[href*="logoff" i],' +
+                'a[href*="signout" i],form[action*="logout" i],' +
+                'form[action*="logoff" i],form[action*="signout" i]');
+              if(!hasLogout){
+                document.querySelectorAll('a,button').forEach(function(el){
+                  var t=(el.innerText||'').trim();
+                  if(t==='خروج'||t==='خروج از حساب') hasLogout=true;
+                });
+              }
+              var xhr=[];
+              try{
+                performance.getEntriesByType('resource').forEach(function(e){
+                  if(e.initiatorType==='fetch'||e.initiatorType==='xmlhttprequest'){
+                    try{
+                      var p=new URL(e.name).pathname;
+                      if(p.indexOf('/Identity/')!==0 && xhr.indexOf(p)<0 && xhr.length<30)
+                        xhr.push(p);
+                    }catch(_){}
+                  }
+                });
+              }catch(_){}
               return JSON.stringify({
-                title:document.title||'',
-                hasLogout:!!document.querySelector('a[href*="Logout" i],form[action*="Logout" i]') || (document.body&&document.body.innerText.indexOf('خروج')>=0),
+                hasLogout:hasLogout,
+                xhr:xhr,
+                headerText:headerText.slice(0,600),
                 text:(document.body?document.body.innerText:'').slice(0,6000),
                 links:links,
                 rows:rows
@@ -1532,29 +1802,81 @@ class MainActivity : Activity() {
             })();
         """.trimIndent()
         view.evaluateJavascript(js) { result ->
+            if (epoch != sessionEpoch) return@evaluateJavascript
             try {
                 val json = org.json.JSONObject(
                     org.json.JSONTokener(result).nextValue() as String
                 )
                 val text = json.optString("text")
-                if (json.optBoolean("hasLogout")) {
-                    prefs().edit().putBoolean(KEY_LOGGED_IN, true)
-                        .putString(KEY_DASHBOARD_URL, view.url ?: "").apply()
-                } else if (text.contains("اخبار") && webOpen &&
-                    prefs().getBoolean(KEY_LOGGED_IN, false)
-                ) {
-                    // Landed on the public news home: session expired.
-                    prefs().edit().putBoolean(KEY_LOGGED_IN, false).apply()
-                    view.loadUrl(LOGIN_URL)
+                if (!json.optBoolean("hasLogout")) {
+                    if (text.contains("اخبار") && webOpen &&
+                        prefs().getBoolean(KEY_LOGGED_IN, false)
+                    ) {
+                        // Public news home: session expired. Clear the
+                        // previous user, then go to login.
+                        pendingClearHistoryAfterLogin = true
+                        clearUserData()
+                        view.loadUrl(LOGIN_URL)
+                    }
+                    // Not a confirmed signed-in page: store nothing
+                    // and keep previous data.
                     return@evaluateJavascript
                 }
+                val edit = prefs().edit().putBoolean(KEY_LOGGED_IN, true)
+                if (dashboardLike) {
+                    ExtractionPolicy.safeStoredUrl(pageUrl)?.let {
+                        edit.putString(KEY_DASHBOARD_URL, it)
+                    }
+                }
+                edit.apply()
+                // Diagnostics for the data layer (paths only, no query,
+                // no join/session/token paths): which menu routes and
+                // XHR endpoints the signed-in page actually uses.
+                if (dashboardLike) {
+                    val menuPaths = mutableSetOf<String>()
+                    val linksArr = json.optJSONArray("links")
+                    if (linksArr != null) {
+                        for (i in 0 until linksArr.length()) {
+                            val path = ExtractionPolicy.pathOf(
+                                linksArr.optJSONObject(i)?.optString("h") ?: ""
+                            )
+                            val lower = path.lowercase()
+                            if (path.isNotBlank() && path != "/" &&
+                                !lower.contains("join") &&
+                                !lower.contains("session") &&
+                                !lower.contains("token") &&
+                                !lower.startsWith("/identity/")
+                            ) menuPaths.add(path)
+                        }
+                    }
+                    val xhrArr = json.optJSONArray("xhr")
+                    val xhrPaths = mutableListOf<String>()
+                    if (xhrArr != null) {
+                        for (i in 0 until xhrArr.length()) {
+                            xhrPaths.add(xhrArr.optString(i))
+                        }
+                    }
+                    AppLog.i(
+                        "routes",
+                        "page=" + ExtractionPolicy.pathOf(pageUrl) +
+                            " menu=" + menuPaths.take(40).joinToString(",") +
+                            " xhr=" + xhrPaths.joinToString(",")
+                    )
+                }
+                if (pendingClearHistoryAfterLogin) {
+                    pendingClearHistoryAfterLogin = false
+                    view.clearHistory()
+                }
+                // Name only from header/nav greeting, never free
+                // body text (announcements mention other names).
                 val nameMatch = Regex(
                     "(?:سلام|خوش آمدید|خوش‌آمدید)[،, ]+([^\n]{2,40})"
-                ).find(text)
+                ).find(json.optString("headerText"))
                 if (nameMatch != null) {
-                    val name = nameMatch.groupValues[1].trim()
-                        .removeSuffix("عزیز").trim()
-                    if (name.isNotBlank() && name.length <= 40) {
+                    val name = ExtractionPolicy.cleanStudentName(
+                        nameMatch.groupValues[1]
+                    )
+                    if (name != null) {
                         prefs().edit().putString(KEY_NAME, name).apply()
                     }
                 }
@@ -1593,14 +1915,21 @@ class MainActivity : Activity() {
                                 id = idCell, name = name, kind = "theory",
                                 icon = "book", tone = "green",
                                 teacher = teacher, code = code, term = term,
-                                url = row.optString("href").takeIf { it.startsWith("https://lms.uoz.ac.ir/") } ?: ""
+                                url = ExtractionPolicy.safeStoredUrl(
+                                    row.optString("href")
+                                )?.takeIf {
+                                    it.startsWith("https://lms.uoz.ac.ir/")
+                                } ?: ""
                             )
                         )
                     }
-                    if (fromTable.isNotEmpty()) {
-                        storeExtractedCourses(fromTable)
-                        AppLog.i("extract", "table courses=" + fromTable.size)
-                        if (!webOpen) renderContent()
+                    if (fromTable.isNotEmpty() &&
+                        (dashboardLike || extractedCourses().isEmpty())
+                    ) {
+                        if (storeExtractedCourses(fromTable, dashboardLike)) {
+                            AppLog.i("extract", "table courses=" + fromTable.size)
+                            if (!webOpen) renderContent()
+                        }
                         return@evaluateJavascript
                     }
                 }
@@ -1614,13 +1943,18 @@ class MainActivity : Activity() {
                 val allLinks = json.optJSONArray("links")
                 if (allLinks != null) {
                     val edit = prefs().edit()
+                    val seenPaths = mutableSetOf<String>()
                     for (i in 0 until allLinks.length()) {
                         val item = allLinks.optJSONObject(i) ?: continue
                         val key = sectionTitles[item.optString("t").trim()] ?: continue
-                        val href = item.optString("h")
-                        if (href.startsWith("https://lms.uoz.ac.ir/")) {
-                            edit.putString("section_" + key, href)
+                        val href = ExtractionPolicy.safeStoredUrl(
+                            item.optString("h")
+                        ) ?: continue
+                        if (!href.startsWith("https://lms.uoz.ac.ir/")) continue
+                        if (!seenPaths.add(ExtractionPolicy.dedupeKey(href))) {
+                            continue
                         }
+                        edit.putString("section_" + key, href)
                     }
                     edit.apply()
                 }
@@ -1670,15 +2004,18 @@ class MainActivity : Activity() {
                             )
                         }
                     }
-                    if (fromText.isNotEmpty()) {
-                        storeExtractedCourses(fromText)
-                        AppLog.i("extract", "text courses=" + fromText.size)
-                        if (!webOpen) renderContent()
+                    if (fromText.isNotEmpty() &&
+                        (dashboardLike || extractedCourses().isEmpty())
+                    ) {
+                        if (storeExtractedCourses(fromText, dashboardLike)) {
+                            AppLog.i("extract", "text courses=" + fromText.size)
+                            if (!webOpen) renderContent()
+                        }
                         return@evaluateJavascript
                     }
                 }
             } catch (e: Exception) {
-                AppLog.e("extract", "failed: " + e.message)
+                AppLog.e("extract", "failed: " + e.javaClass.simpleName)
             }
         }
     }
@@ -1724,7 +2061,10 @@ class MainActivity : Activity() {
     // redirects back to login on its own.
     private fun startUrl(): String =
         if (prefs().getBoolean(KEY_LOGGED_IN, false)) {
-            prefs().getString(KEY_DASHBOARD_URL, "")?.ifBlank { DASHBOARD_URL }
+            // Never the site root: that is the public news home, not
+            // the student dashboard (Claude research, 2026-12-14).
+            prefs().getString(KEY_DASHBOARD_URL, "")
+                ?.takeIf { it.isNotBlank() && ExtractionPolicy.pathOf(it) != "/" }
                 ?: DASHBOARD_URL
         } else LOGIN_URL
 
@@ -1835,12 +2175,6 @@ class MainActivity : Activity() {
             }
             pendingPermission = null
         }
-        if (requestCode == REQ_STORAGE) {
-            val granted = grantResults.isNotEmpty() &&
-                grantResults[0] == PackageManager.PERMISSION_GRANTED
-            if (granted) pendingDownload?.invoke() else toast("بدون اجازه حافظه دانلود انجام نمی‌شود")
-            pendingDownload = null
-        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -1890,8 +2224,10 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val LOGIN_URL = "https://lms.uoz.ac.ir/Identity/Account/Login?returnUrl=%2F"
-        private const val DASHBOARD_URL = "https://lms.uoz.ac.ir/"
+        private const val LOGIN_URL =
+            "https://lms.uoz.ac.ir/Identity/Account/Login?returnUrl=%2FStudent%2FDashboard"
+        private const val DASHBOARD_URL = "https://lms.uoz.ac.ir/Student/Dashboard"
+        private const val CLASS_URL = "https://lms.uoz.ac.ir/Student/OnlineClass"
         private const val KEY_LOGGED_IN = "loggedInOnce"
         private const val KEY_ACCENT = "accentColor"
         private const val KEY_FONT = "fontScale"
@@ -1905,6 +2241,5 @@ class MainActivity : Activity() {
         private const val KEY_REMIND_CLASS = "remindClass"
         private const val REQ_MIC = 1001
         private const val REQ_FILE = 1002
-        private const val REQ_STORAGE = 1003
     }
 }

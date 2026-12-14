@@ -12,7 +12,7 @@ import java.net.URLDecoder
  *  - Adobe app hand-offs (intent:// and custom schemes) are never launched. The room
  *    address is recovered from the browser fallback URL, or rebuilt from the
  *    hand-off's own host/path/query, but only when that host is trusted.
- *  - Microphone only for trusted hosts.
+ *  - Microphone only for exact known hosts (no wildcards).
  *
  * Never logs URLs: join links carry a session value that is treated like a password.
  */
@@ -100,8 +100,18 @@ object UrlPolicy {
         return h.isNotEmpty() && trusted.any { h == it || h.endsWith(".$it") }
     }
 
-    fun mayUseMicrophone(host: String?, trusted: Set<String> = TRUSTED_DOMAINS): Boolean =
-        isTrustedHost(host, trusted)
+    /**
+     * Microphone is far narrower than navigation: exact hosts only,
+     * no domain wildcards. vc.uoz.ac.ir is the class host already used
+     * in this codebase's tests; any other class host is denied until
+     * it is verified and added here explicitly.
+     */
+    val MICROPHONE_HOSTS: Set<String> = setOf("lms.uoz.ac.ir", "vc.uoz.ac.ir")
+
+    fun mayUseMicrophone(host: String?): Boolean {
+        val h = host?.lowercase()?.trimEnd('.') ?: return false
+        return h in MICROPHONE_HOSTS
+    }
 
     /** java.net.URI resolves user-info correctly: https://lms.uoz.ac.ir@evil.example/ -> evil.example. */
     private fun hostOf(url: String): String? =
