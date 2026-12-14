@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.4.2 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v0.5.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -1022,6 +1022,44 @@ class MainActivity : Activity() {
      * never from the URL alone. On the first confirmed page after a
      * login, the back history (which contains the login page) is cut.
      */
+
+    // Endpoint discovery (owner-approved): logs only URL paths found in
+    // inline scripts / bindTable, numbers masked. No bodies, cookies,
+    // tokens or personal data.
+    private fun probeEndpointPaths(view: WebView) {
+        val js = """
+            (() => {
+              const src = [...document.scripts].filter(s => !s.src)
+                .map(s => s.textContent).join('\n')
+                + (typeof window.bindTable === 'function' ? String(window.bindTable) : '');
+              const hits = src.match(/["'`]\/[A-Za-z0-9_\-\/]+/g) || [];
+              const paths = [...new Set(hits.map(h =>
+                h.slice(1).replace(/\d+/g, '{n}')))];
+              const forms = [...document.forms].map(f =>
+                new URL(f.action, location.href).pathname.replace(/\d+/g, '{n}'));
+              return JSON.stringify({page: location.pathname, paths, forms});
+            })()
+        """.trimIndent()
+        view.evaluateJavascript(js) { result ->
+            try {
+                val json = org.json.JSONObject(
+                    org.json.JSONTokener(result).nextValue().toString()
+                )
+                AppLog.i("probe", "page=" + json.optString("page"))
+                val paths = json.optJSONArray("paths")
+                if (paths != null) for (i in 0 until paths.length()) {
+                    AppLog.i("probe", "path " + paths.optString(i))
+                }
+                val forms = json.optJSONArray("forms")
+                if (forms != null) for (i in 0 until forms.length()) {
+                    AppLog.i("probe", "form " + forms.optString(i))
+                }
+            } catch (e: Exception) {
+                AppLog.w("probe", "parse failed")
+            }
+        }
+    }
+
     private fun checkLoggedIn(view: WebView) {
         val epoch = sessionEpoch
         val js = "(function(){return !!document.querySelector(" +
@@ -1319,6 +1357,7 @@ class MainActivity : Activity() {
                 } else {
                     CookieManager.getInstance().flush()
                     checkLoggedIn(view)
+                    probeEndpointPaths(view)
                     extractUserData(view)
                     view.postDelayed({ extractUserData(view) }, 1800)
                     view.postDelayed({ extractUserData(view) }, 4500)
