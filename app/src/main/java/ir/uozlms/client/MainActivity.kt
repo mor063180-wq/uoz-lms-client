@@ -115,7 +115,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("app", "start v0.7.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
+        AppLog.i("app", "start v0.8.0 android=${Build.VERSION.SDK_INT} model=${Build.MODEL}")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -1087,6 +1087,8 @@ class MainActivity : Activity() {
             if (epoch != sessionEpoch) return@evaluateJavascript
             if (result == "true") {
                 prefs().edit().putBoolean(KEY_LOGGED_IN, true).apply()
+                directFetchCourses()
+                directFetchAllSections()
                 if (pendingClearHistoryAfterLogin) {
                     pendingClearHistoryAfterLogin = false
                     view.clearHistory()
@@ -1375,8 +1377,6 @@ class MainActivity : Activity() {
                     CookieManager.getInstance().flush()
                     checkLoggedIn(view)
                     probeEndpointPaths(view)
-                    directFetchCourses()
-                    directFetchAllSections()
                     extractUserData(view)
                     view.postDelayed({ extractUserData(view) }, 1800)
                     view.postDelayed({ extractUserData(view) }, 4500)
@@ -1813,6 +1813,14 @@ class MainActivity : Activity() {
                     CookieManager.getInstance().getCookie(url.toString())
                         ?.let { conn.setRequestProperty("Cookie", it) }
                     conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+                    if (path.endsWith("_Grid")) {
+                        conn.requestMethod = "POST"
+                        conn.doOutput = true
+                        conn.setRequestProperty(
+                            "Content-Type", "application/x-www-form-urlencoded"
+                        )
+                        conn.outputStream.write("page=1".toByteArray())
+                    }
                     val code = conn.responseCode
                     AppLog.i("direct", key + " status=" + code)
                     if (code != 200) continue
