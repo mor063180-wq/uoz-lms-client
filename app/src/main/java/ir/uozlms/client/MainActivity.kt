@@ -1723,8 +1723,7 @@ class MainActivity : Activity() {
     // Direct data fetch (owner direction): call the site's own data
     // endpoints with the session cookie instead of showing web pages.
     // Logs status/counts only, never bodies or cookies.
-    private fun directFetchCourses()
-                    directFetchAllSections() {
+    private fun directFetchCourses() {
         Thread {
             try {
                 val url = java.net.URL("https://lms.uoz.ac.ir/Student/Course")
@@ -1747,7 +1746,7 @@ class MainActivity : Activity() {
                 AppLog.i("direct", "Course parsed=" + courses.size)
                 if (courses.isNotEmpty()) {
                     runOnUiThread {
-                        if (storeExtractedCourses(courses, true)) render()
+                        if (storeExtractedCourses(courses, true)) renderContent()
                     }
                 }
             } catch (e: Exception) {
@@ -1833,7 +1832,7 @@ class MainActivity : Activity() {
                     AppLog.w("direct", key + " failed " + e.javaClass.simpleName)
                 }
             }
-            runOnUiThread { render() }
+            runOnUiThread { renderContent() }
         }.start()
     }
 
